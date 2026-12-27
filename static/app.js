@@ -36,6 +36,8 @@ function toast(msg) {
 const S = { st: null, view: null, tab: "unfollow", cand: { unfollow: null, follow: null },
   sel: { unfollow: new Set(), follow: new Set() }, q: "", skipPrivate: false, loading: null };
 const KIND = { unfollow: "Dejar de seguir", follow: "Seguir" };
+// Lo que realmente se enviará: «Omitir privadas» también las saca de la selección, no solo de la vista.
+const picked = (t) => (S.cand[t] || []).filter((u) => S.sel[t].has(u.pk) && !(t === "follow" && S.skipPrivate && u.private));
 const jobActive = () => S.st && ["running", "waiting"].includes(S.st.job.status);
 
 /* ---------- vistas de acceso ---------- */
@@ -143,7 +145,7 @@ function live() {
   $("#banner").replaceChildren(...(st.cooldown > 0 ? [h("div", { class: "banner bad", role: "status" },
     `Instagram pidió una pausa. Se reanuda en ${mins(st.cooldown)}.`)] : []));
   renderJob(st.job);
-  const go = $("#go"); if (go) go.disabled = jobActive() || !S.sel[S.tab].size || st.cooldown > 0;
+  const go = $("#go"); if (go) go.disabled = jobActive() || !picked(S.tab).length || st.cooldown > 0;
 }
 
 function renderJob(j) {
@@ -220,7 +222,7 @@ function renderList() {
   $("#results").replaceChildren(
     h("div", { class: "list-head" }, search,
       t === "follow" ? h("label", { class: "row small", style: { gap: "6px", alignItems: "center" } },
-        h("input", { type: "checkbox", checked: S.skipPrivate, onchange: (e) => { S.skipPrivate = e.target.checked; renderList(); } }), "Omitir privadas") : null,
+        h("input", { type: "checkbox", checked: S.skipPrivate, onchange: (e) => { S.skipPrivate = e.target.checked; renderList(); updateBar(); } }), "Omitir privadas") : null,
       h("button", { class: "ghost", onclick: () => all(true) }, "Marcar visibles"),
       h("button", { class: "ghost", onclick: () => all(false) }, "Desmarcar visibles")),
     rows.length ? h("div", { class: "list" }, rows) : h("div", { class: "empty" }, S.cand[t].length ? "Ningún resultado con ese filtro." : "No hay cuentas para mostrar. ¡Todo en orden!"));
@@ -233,7 +235,7 @@ function actionBar() {
 }
 
 function updateBar() {
-  const t = S.tab, n = S.sel[t].size;
+  const t = S.tab, n = picked(t).length;
   if (!$("#cnt")) return;
   $("#cnt").textContent = `${n} de ${S.cand[t].length} seleccionadas`;
   $("#eta").textContent = n ? `Tiempo estimado respetando tus límites: ${mins(estimate(t, Math.min(n, 500)))}` + (n > 500 ? " · máx. 500 por trabajo" : "") : "";
@@ -241,8 +243,8 @@ function updateBar() {
 }
 
 async function start(t) {
-  const byPk = new Map(S.cand[t].map((u) => [u.pk, u]));
-  const targets = [...S.sel[t]].slice(0, 500).map((pk) => ({ pk, username: byPk.get(pk).username }));
+  const targets = picked(t).slice(0, 500).map((u) => ({ pk: u.pk, username: u.username }));
+  if (t === "unfollow" && !confirm(`¿Dejar de seguir a ${targets.length} ${targets.length === 1 ? "cuenta" : "cuentas"}?`)) return;
   try {
     await api("job/start", { kind: t, targets });
     S.cand[t] = null; S.sel[t] = new Set();

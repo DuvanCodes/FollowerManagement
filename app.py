@@ -61,6 +61,11 @@ def ig_ready(_=Depends(authed)):
         raise HTTPException(409, "Conecta primero tu cuenta de Instagram")
 
 
+def not_paused(_=Depends(ig_ready)):
+    if (cd := limits.cooldown_until() - time.time()) > 0:
+        raise HTTPException(409, f"Instagram pidió una pausa; vuelve en {int(cd // 60) + 1} min")
+
+
 # ---------- acceso a la app ----------
 fails = {}  # ip -> (intentos, bloqueado_hasta)  # ponytail: en memoria; Redis si hay varias instancias
 
@@ -131,11 +136,13 @@ def ig_login(b: IGLogin):
         raise
     except Exception as e:
         raise HTTPException(502, ig_error(e)[0])
+    stop.set()  # un trabajo de la sesión anterior no debe seguir con la nueva
     return {"ok": True}
 
 
 @app.post("/api/ig/logout", dependencies=[Depends(authed)])
 def ig_logout():
+    stop.set()
     ig.logout()
     return {"ok": True}
 
@@ -145,7 +152,7 @@ class Analyze(BaseModel):
     amount: int = Field(100, ge=1, le=300)
 
 
-@app.post("/api/analyze/unfollow", dependencies=[Depends(ig_ready)])
+@app.post("/api/analyze/unfollow", dependencies=[Depends(not_paused)])
 def analyze_unfollow():
     try:
         return ig.non_followers()
@@ -155,7 +162,7 @@ def analyze_unfollow():
         raise HTTPException(502, ig_error(e)[0])
 
 
-@app.post("/api/analyze/follow", dependencies=[Depends(ig_ready)])
+@app.post("/api/analyze/follow", dependencies=[Depends(not_paused)])
 def analyze_follow(b: Analyze):
     if not b.username:
         raise HTTPException(422, "Indica la cuenta de la que quieres seguir a los seguidores")
@@ -181,21 +188,32 @@ def log(msg):
 def run(kind, targets):
     call = {"follow": "user_follow", "unfollow": "user_unfollow"}[kind]
     final, errors = "done", 0
+    client = ig.cl  # el trabajo pertenece a esta sesión: si se cambia de cuenta, se detiene
+
+    def halted():
+        return stop.is_set() or ig.cl is not client
+
     for t in targets:
-        while not stop.is_set() and (w := limits.wait_seconds(kind)) > 0:
+        while not halted() and (w := limits.wait_seconds(kind)) > 0:
             job.update(status="waiting", resume_at=time.time() + w)
             stop.wait(min(w, 5))
-        if stop.is_set():
+        if halted():
             final = "stopped"
             break
         job.update(status="running", resume_at=None)
         try:
             with ig.lock:
-                ok = getattr(ig.cl, call)(int(t.pk))
+                if halted():  # pudo cambiar mientras se esperaba el lock
+                    final = "stopped"
+                    break
+                ok = getattr(client, call)(int(t.pk))
             # unfollow: Instagram puede responder sin error y no aplicarlo (follow da False si ya lo seguías)
             if not ok and kind == "unfollow":
                 raise RuntimeError("Instagram no aplicó la acción")
         except Exception as e:
+            if ig.cl is not client:  # el error es de la sesión anterior: no debe cerrar la nueva
+                final = "stopped"
+                break
             msg, fatal = ig_error(e)
             log(f"@{t.username}: {msg}")
             job["failed"] += 1
@@ -223,13 +241,11 @@ class Start(BaseModel):
     targets: list[Target] = Field(min_length=1, max_length=500)
 
 
-@app.post("/api/job/start", dependencies=[Depends(ig_ready)])
+@app.post("/api/job/start", dependencies=[Depends(not_paused)])
 def job_start(b: Start):
     global thread
     if thread and thread.is_alive():
         raise HTTPException(409, "Ya hay un trabajo en curso")
-    if (cd := limits.cooldown_until() - time.time()) > 0:
-        raise HTTPException(409, f"Instagram pidió una pausa; vuelve en {int(cd // 60) + 1} min")
     targets = list({t.pk: t for t in b.targets}.values())
     if b.kind == "follow":
         targets = [t for t in targets if not limits.already_followed(t.pk)]

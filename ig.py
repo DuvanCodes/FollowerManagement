@@ -7,6 +7,7 @@ import threading
 
 from cryptography.fernet import Fernet
 from instagrapi import Client
+from instagrapi.exceptions import LoginRequired
 
 import limits
 
@@ -63,10 +64,15 @@ def restore():
             data = json.loads(_fernet().decrypt(f.read()))
         c = _new()
         c.set_settings(data["settings"])
-        c.account_info()  # valida que la sesión siga viva
-        cl, username = c, data["username"]
     except Exception:
+        return  # ilegible (p. ej. cambió SECRET_KEY): se conserva; al volver a conectar se sobrescribe
+    cl, username = c, data["username"]
+    try:
+        c.account_info()  # valida que la sesión siga viva
+    except LoginRequired:
         logout()
+    except Exception:
+        pass  # red caída, 429...: no prueba que la sesión haya vencido, así que no se borra
 
 
 def logout():

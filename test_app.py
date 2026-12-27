@@ -3,7 +3,9 @@ import tempfile
 
 os.environ.update(APP_PASSWORD="clave-de-prueba-1", SECRET_KEY="x" * 40, DATA_DIR=tempfile.mkdtemp())
 
+import pytest  # noqa: E402
 from fastapi.testclient import TestClient  # noqa: E402
+from instagrapi.exceptions import ClientThrottledError, LoginRequired  # noqa: E402
 
 import app as appmod  # noqa: E402
 
@@ -33,8 +35,6 @@ def test_lockout():
 
 def test_non_followers_rejects_incomplete_list():
     from types import SimpleNamespace as NS
-
-    import pytest
 
     import ig
 
@@ -68,8 +68,6 @@ def test_non_followers_rejects_incomplete_list():
 def test_throttle_triggers_cooldown():
     import time
 
-    from instagrapi.exceptions import ClientThrottledError
-
     import limits
 
     try:
@@ -77,3 +75,91 @@ def test_throttle_triggers_cooldown():
         assert fatal and limits.cooldown_until() > time.time() + 3000
     finally:
         limits._q("DELETE FROM kv WHERE k='cooldown'")
+
+
+def _connected(monkeypatch, client):
+    import ig
+
+    monkeypatch.setattr(ig, "cl", client)
+    appmod.fails.clear()
+    assert c.post("/api/auth/login", json={"password": "clave-de-prueba-1"}, headers=H).status_code == 200
+
+
+def test_analyze_respects_cooldown(monkeypatch):
+    import limits
+
+    _connected(monkeypatch, object())  # sin métodos: si llegara a consultar Instagram daría 502
+    limits.set_cooldown(600)
+    try:
+        for path, body in (("unfollow", {}), ("follow", {"username": "alguien"})):
+            r = c.post("/api/analyze/" + path, json=body, headers=H)
+            assert r.status_code == 409 and "pausa" in r.json()["detail"]
+    finally:
+        limits._q("DELETE FROM kv WHERE k='cooldown'")
+
+
+@pytest.mark.parametrize("fails_with", [None, LoginRequired])
+def test_job_stops_when_account_changes(monkeypatch, fails_with):
+    import ig
+    import limits
+
+    calls = []
+
+    class New:
+        def user_unfollow(self, pk):
+            calls.append(("nueva", pk))
+            return True
+
+    new = New()
+
+    class Old:
+        def user_unfollow(self, pk):
+            calls.append(("vieja", pk))
+            ig.cl = new  # cambio de cuenta a mitad de la acción
+            if fails_with:
+                raise fails_with("sesión anterior")
+            return True
+
+    monkeypatch.setattr(ig, "cl", Old())
+    monkeypatch.setitem(limits.LIMITS, "unfollow", (10**7, 10**7))  # sin esperas entre acciones
+    appmod.stop.clear()
+    appmod.job.update(done=0, failed=0, log=[])
+    appmod.run("unfollow", [appmod.Target(pk=str(i), username=f"u{i}") for i in (1, 2, 3)])
+    assert calls == [("vieja", 1)]
+    assert appmod.job["status"] == "stopped"
+    assert ig.cl is new  # la sesión nueva sigue conectada
+
+
+def test_ig_logout_stops_job(monkeypatch):
+    _connected(monkeypatch, object())
+    appmod.stop.clear()
+    assert c.post("/api/ig/logout", headers=H).status_code == 200
+    assert appmod.stop.is_set()
+
+
+@pytest.mark.parametrize("error, kept", [(None, True), (ConnectionError, True), (ClientThrottledError, True),
+                                         (LoginRequired, False)])
+def test_restore_only_drops_expired_session(monkeypatch, tmp_path, error, kept):
+    import ig
+
+    class Fake:
+        def get_settings(self):
+            return {}
+
+        def set_settings(self, _):
+            pass
+
+        def account_info(self):
+            if error:
+                raise error("x")
+
+    file = tmp_path / "session.bin"
+    monkeypatch.setattr(ig, "FILE", str(file))
+    monkeypatch.setattr(ig, "_new", Fake)
+    monkeypatch.setattr(ig, "cl", Fake())
+    monkeypatch.setattr(ig, "username", "yo")
+    ig._save()
+    ig.cl = ig.username = None
+    ig.restore()
+    assert file.exists() == kept
+    assert (ig.cl is not None) == kept and ig.username == ("yo" if kept else None)
